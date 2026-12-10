@@ -1,0 +1,72 @@
+name: Update Activity Waveform
+
+on:
+  schedule:
+    - cron: "15 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-waveform
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Generate dual-theme waveform SVGs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+        run: python3 scripts/generate_waveform.py --out-dir "$RUNNER_TEMP/waveform"
+
+      - name: Publish changed SVGs to orphan output branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          NEW_DIR="$RUNNER_TEMP/waveform"
+          OLD_DIR="$RUNNER_TEMP/existing-output"
+          PUB_DIR="$RUNNER_TEMP/publish"
+          REMOTE_URL="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          rm -rf "$OLD_DIR" "$PUB_DIR"
+          mkdir -p "$OLD_DIR" "$PUB_DIR"
+
+          CHANGED=1
+          if git ls-remote --exit-code --heads "$REMOTE_URL" output >/dev/null 2>&1; then
+            git clone --depth=1 --branch output --single-branch "$REMOTE_URL" "$OLD_DIR"
+            if [ -f "$OLD_DIR/activity-light.svg" ] && [ -f "$OLD_DIR/activity-dark.svg" ]; then
+              OLD_HASH=$(sha256sum "$OLD_DIR/activity-light.svg" "$OLD_DIR/activity-dark.svg" | awk '{print $1}' | tr '\n' ' ')
+              NEW_HASH=$(sha256sum "$NEW_DIR/activity-light.svg" "$NEW_DIR/activity-dark.svg" | awk '{print $1}' | tr '\n' ' ')
+              if [ "$OLD_HASH" = "$NEW_HASH" ]; then
+                CHANGED=0
+              fi
+            fi
+          fi
+
+          if [ "$CHANGED" -eq 0 ]; then
+            echo "Waveforms unchanged; skipping force-push to output branch."
+            echo "- **Publish status:** Skipped (SHA-256 unchanged)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          cp "$NEW_DIR/activity-light.svg" "$NEW_DIR/activity-dark.svg" "$PUB_DIR/"
+          cd "$PUB_DIR"
+          git init -b output
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add activity-light.svg activity-dark.svg
+          git commit -m "chore: update activity waveform SVGs"
+          git push --force "$REMOTE_URL" HEAD:refs/heads/output
+          echo "- **Publish status:** Pushed single orphan commit to \`output\`" >> "$GITHUB_STEP_SUMMARY"
